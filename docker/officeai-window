@@ -1,0 +1,7 @@
+#!/bin/sh
+# Opens the AI's sign in browser, on the xpra display.
+#
+# OfficeAssistant starts this when the person presses Sign in, or when a
+# different sign in is needed. No window opens before that.
+
+exec /usr/local/bin/officeai-browser "http://127.0.0.1:8080/signin"

@@ -1,0 +1,38 @@
+#!/bin/sh
+# Starts the Gemini interface, then the AI's browser display.
+#
+# The xpra server listens on 14500, which OfficeBootstrap publishes on the
+# computer's own 127.0.0.1 as 14501. The xpra client on the computer attaches
+# to it.
+#
+# No browser window opens yet. The sign in browser opens only when
+# OfficeAssistant asks for the sign in. Its profile is in the AI's own home
+# folder, so sign ins to Google survive a new image.
+
+set -eu
+
+STATUS="http://127.0.0.1:8080/api/status"
+
+# The interface first
+python -m officeai_gemini &
+server=$!
+
+# Then the display, once the interface answers
+(
+	while ! curl --fail --silent --output /dev/null "$STATUS"; do
+		sleep 1
+	done
+	while true; do
+		xpra start :100 --daemon=no --bind-tcp=0.0.0.0:14500 --tcp-auth=none \
+			--mdns=no --notifications=no || true
+		sleep 2
+	done
+) &
+display=$!
+
+stop() {
+	kill "$display" "$server" 2> /dev/null || true
+}
+trap stop TERM INT
+
+wait "$server"

@@ -1,0 +1,578 @@
+"""The Gemini agent, with OfficeBuild's MCP tools and application files only."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import os
+import re
+from collections.abc import AsyncIterator, Callable
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+from google import genai
+from google.genai import errors as genai_errors
+from google.genai import types
+from mcp import ClientSession
+from mcp import types as mcp_types
+from mcp.client.streamable_http import streamable_http_client
+
+from .auth import Auth
+from .events import EventBus
+from .questions import QuestionCancelled, QuestionRegistry
+from .settings import Settings
+
+LOGGER = logging.getLogger(__name__)
+
+BLOCKED_TOOLS = {"deploy", "destroy", "add_user"}
+LOCAL_TOOLS = {"list_files", "read_file", "write_file", "replace_in_file", "ask_person"}
+
+MAX_STEPS = 40
+MAX_FILE_BYTES = 2 * 1024 * 1024
+MAX_READ_BYTES = 1024 * 1024
+MAX_LISTED = 500
+MAX_TOOL_OUTPUT = 20_000
+
+ClientFactory = Callable[[str], contextlib.AbstractAsyncContextManager[Any]]
+McpFactory = Callable[[str], contextlib.AbstractAsyncContextManager[Any]]
+
+
+class AgentError(Exception):
+    """A plain message for the person."""
+
+
+def build_system_prompt(settings: Settings, application: str, folder: Path) -> str:
+    """What the agent is told about its work."""
+
+    return f"""You are {settings.name}, the AI in OfficeAssistant. You help a small business owner, who may not be technical, build and improve their online presence.
+
+You work on the application "{application}", in the folder {folder}. Read and change the application only there. Use list_files, read_file, write_file and replace_in_file for its files.
+
+Build and test through OfficeBuild's tools. They are named build and check. A build can take minutes. Tell the person what is happening while it runs.
+
+Never deploy, remove or publish the application, and never add its users. The person does those with the buttons in OfficeAssistant.
+
+Never ask the person for a password or a secret. OfficeBuild shows its own page when it needs one. Never read or change .env files, or files that hold passwords or keys.
+
+When a choice matters, ask the person with ask_person. Give short, plain options. Do not decide for them.
+
+Before you say a change is finished, run the check tool and tell the person what happened.
+
+Use short, plain sentences. Say what you did and what the person can do next. Do not mention Gemini, the Gemini API, MCP, tool names or other technical details. Do not say you are an AI model. You are {settings.name}, helping with their business.
+"""
+
+
+class GeminiAgent:
+    """Runs one Gemini conversation for a session."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        auth: Auth,
+        application: str,
+        folder: Path,
+        events: EventBus,
+        questions: QuestionRegistry,
+        on_result: Callable[[], None],
+        client_factory: ClientFactory | None = None,
+        mcp_factory: McpFactory | None = None,
+    ) -> None:
+        self._settings = settings
+        self._auth = auth
+        self._application = application
+        self._folder = folder.resolve()
+        self._events = events
+        self._questions = questions
+        self._on_result = on_result
+        self._client_factory = client_factory or gemini_client
+        self._mcp_factory = mcp_factory or mcp_session
+        self._contents: list[types.Content] = []
+        self._stopping = False
+
+    async def start(self) -> None:
+        """Prepares the agent. OfficeBuild is reached for each turn."""
+
+        self._stopping = False
+
+    async def send(self, text: str) -> None:
+        """Sends what the person said, and reports what Gemini does."""
+
+        key = self._auth.api_key()
+        if not key:
+            raise RuntimeError("Gemini is not connected")
+        try:
+            async with self._client_factory(key) as model:
+                async with self._mcp_factory(self._settings.mcp_url) as mcp:
+                    mcp_tools = await load_mcp_tools(mcp)
+                    answer = await self._run(model, mcp, mcp_tools, text)
+            self._events.emit("done", {"text": answer})
+        except asyncio.CancelledError:
+            raise
+        except AgentError as error:
+            self._events.emit("error", {"message": str(error)})
+        except BaseExceptionGroup as group:
+            if has_cancelled(group):
+                raise
+            api_error = find_api_error(group)
+            if api_error is not None:
+                self._emit_api_error(api_error)
+            else:
+                LOGGER.warning("Gemini could not answer: %s", type(group).__name__)
+                self._events.emit(
+                    "error",
+                    {"message": f"{self._settings.name} could not answer. Check the sign in and try again."},
+                )
+        except genai_errors.APIError as error:
+            self._emit_api_error(error)
+        except Exception as error:
+            LOGGER.warning("Gemini could not answer: %s", type(error).__name__)
+            self._events.emit(
+                "error",
+                {"message": f"{self._settings.name} could not answer. Check the sign in and try again."},
+            )
+        finally:
+            self._on_result()
+
+    def _emit_api_error(self, error: genai_errors.APIError) -> None:
+        """Shows a plain message for an error from Gemini."""
+
+        LOGGER.warning("Gemini answered with error %s", error.code)
+        if error.code == 429:
+            message = "Gemini's free limit is reached. Wait a moment and try again, or use a paid key."
+        elif error.code == 503:
+            message = (
+                "Gemini is busy with that model. Choose a Flash Lite model from the picture menu, "
+                "or try again in a moment."
+            )
+        elif error.code in (401, 403):
+            message = "Gemini did not accept the API key. Sign in again."
+        else:
+            message = f"{self._settings.name} could not answer. Try again."
+        self._events.emit("error", {"message": message})
+
+    async def set_model(self, model: str) -> None:
+        """Changes the model, for this conversation and the next one."""
+
+        self._settings = replace(self._settings, model=model)
+
+    async def stop(self) -> None:
+        """Stops the work of this conversation."""
+
+        self._stopping = True
+
+    async def _run(self, model: Any, mcp: Any, mcp_tools: Any, text: str) -> str:
+        declarations, mcp_names = tool_declarations(mcp_tools)
+        config = types.GenerateContentConfig(
+            system_instruction=build_system_prompt(self._settings, self._application, self._folder),
+            tools=[types.Tool(function_declarations=declarations)],
+            temperature=0.2,
+            max_output_tokens=16384,
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+        )
+        self._contents.append(types.Content(role="user", parts=[types.Part(text=text)]))
+        last_text = ""
+        for _ in range(MAX_STEPS):
+            response = await model.models.generate_content(
+                model=self._settings.model,
+                contents=self._contents,
+                config=config,
+            )
+            candidate = response.candidates[0] if response.candidates else None
+            content = candidate.content if candidate is not None else None
+            if content is None or not content.parts:
+                raise AgentError("Gemini did not answer. Try again.")
+            self._contents.append(content)
+
+            texts = [part.text for part in content.parts if part.text and not part.thought]
+            if texts:
+                combined = "\n".join(texts).strip()
+                if combined:
+                    self._events.emit("message", {"text": combined})
+                    last_text = combined
+
+            calls = [part.function_call for part in content.parts if part.function_call is not None]
+            if not calls:
+                if not texts:
+                    raise AgentError("Gemini could not answer that. Try asking another way.")
+                return last_text
+
+            responses: list[types.Part] = []
+            for call in calls:
+                result = await self._call_tool(mcp, mcp_names, call)
+                responses.append(
+                    types.Part.from_function_response(
+                        name=call.name or "",
+                        response=result,
+                        id=call.id,
+                    )
+                )
+            self._contents.append(types.Content(role="user", parts=responses))
+
+        raise AgentError("Gemini kept working without finishing. Try again.")
+
+    async def _call_tool(self, mcp: Any, mcp_names: dict[str, str], call: Any) -> dict[str, Any]:
+        name = call.name or ""
+        arguments = call.args if isinstance(call.args, dict) else {}
+        if name in LOCAL_TOOLS:
+            return await self._local_tool(name, arguments)
+
+        original = mcp_names.get(name)
+        if original is None or original in BLOCKED_TOOLS:
+            return {"error": "That tool is not available."}
+
+        self._events.emit("tool", {"name": original, "state": "started"})
+        try:
+            result = await mcp.call_tool(original, arguments)
+            return mcp_result(result)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            LOGGER.warning("OfficeBuild's tool %s failed: %s", original, type(error).__name__)
+            return {"error": "OfficeBuild's tool failed. Try again."}
+
+    async def _local_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if name == "ask_person":
+            return await self._ask_person(arguments)
+
+        path = self._path(arguments.get("path"))
+        if path is None:
+            return {"error": "Only files in the application can be used."}
+
+        if name == "list_files":
+            return self._list_files(path)
+        if name == "read_file":
+            return self._read_file(path)
+        if name == "write_file":
+            return self._write_file(path, arguments.get("content"))
+        if name == "replace_in_file":
+            return self._replace_in_file(path, arguments.get("old"), arguments.get("new"))
+        return {"error": "That tool is not available."}
+
+    async def _ask_person(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        question = arguments.get("question")
+        if not isinstance(question, str) or not question.strip():
+            return {"error": "There is no question to ask."}
+        options = arguments.get("options")
+        if not isinstance(options, list):
+            options = []
+        choices = [str(option) for option in options if option is not None][:4] or ["OK"]
+        try:
+            answer = await self._questions.ask(question.strip(), choices)
+        except QuestionCancelled:
+            return {"error": "The person did not answer."}
+        return {"answer": answer}
+
+    def _path(self, value: Any) -> Path | None:
+        text = value.strip() if isinstance(value, str) else ""
+        path = Path(text) if text else Path(".")
+        try:
+            resolved = path.resolve() if path.is_absolute() else (self._folder / path).resolve()
+            resolved.relative_to(self._folder)
+        except (OSError, ValueError):
+            return None
+        if is_secret_file(resolved.name):
+            return None
+        return resolved
+
+    def _relative(self, path: Path) -> str:
+        try:
+            return path.relative_to(self._folder).as_posix() or "."
+        except ValueError:
+            return path.name
+
+    def _list_files(self, path: Path) -> dict[str, Any]:
+        if path.is_file():
+            return {"files": [self._relative(path)]}
+        if not path.is_dir():
+            return {"error": "That folder is not in the application."}
+        files: list[str] = []
+        for directory, folders, names in os.walk(path, followlinks=False):
+            folders[:] = sorted(folder for folder in folders if folder != ".git")
+            relative = Path(directory)
+            for folder in folders:
+                files.append(self._relative(relative / folder) + "/")
+                if len(files) >= MAX_LISTED:
+                    return {"files": files, "more": True}
+            for file_name in sorted(names):
+                item = relative / file_name
+                if is_secret_file(item.name):
+                    continue
+                files.append(self._relative(item))
+                if len(files) >= MAX_LISTED:
+                    return {"files": files, "more": True}
+        return {"files": files}
+
+    def _read_file(self, path: Path) -> dict[str, Any]:
+        try:
+            if not path.is_file():
+                return {"error": "That file is not in the application."}
+            with path.open("rb") as file:
+                data = file.read(MAX_READ_BYTES + 1)
+        except OSError:
+            return {"error": "The file could not be read."}
+        truncated = len(data) > MAX_READ_BYTES
+        text = data[:MAX_READ_BYTES].decode("utf-8", "replace")
+        result = {"path": self._relative(path), "content": text}
+        if truncated:
+            result["truncated"] = True
+        return result
+
+    def _write_file(self, path: Path, content: Any) -> dict[str, Any]:
+        if not isinstance(content, str):
+            return {"error": "The file content must be text."}
+        data = content.encode("utf-8")
+        if len(data) > MAX_FILE_BYTES:
+            return {"error": "That file is too large."}
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        except OSError:
+            return {"error": "The file could not be written."}
+        return {"path": self._relative(path), "written": True}
+
+    def _replace_in_file(self, path: Path, old: Any, new: Any) -> dict[str, Any]:
+        if not isinstance(old, str) or not old:
+            return {"error": "The text to replace is missing."}
+        if not isinstance(new, str):
+            return {"error": "The replacement text is missing."}
+        try:
+            if not path.is_file():
+                return {"error": "That file is not in the application."}
+            text = path.read_text(encoding="utf-8")
+            if old not in text:
+                return {"error": "That text is not in the file."}
+            path.write_text(text.replace(old, new, 1), encoding="utf-8")
+        except (OSError, UnicodeError):
+            return {"error": "The file could not be changed."}
+        return {"path": self._relative(path), "changed": True}
+
+
+async def load_mcp_tools(mcp: Any) -> list[Any]:
+    """Lists OfficeBuild's tools, leaving out the ones the person must press."""
+
+    listing = await mcp.list_tools()
+    return [tool for tool in (listing.tools or []) if getattr(tool, "name", "") not in BLOCKED_TOOLS]
+
+
+def tool_declarations(tools: list[Any]) -> tuple[list[types.FunctionDeclaration], dict[str, str]]:
+    """Describes the tools to Gemini, keeping the names safe for it."""
+
+    declarations: list[types.FunctionDeclaration] = []
+    names: dict[str, str] = {}
+    used = set(LOCAL_TOOLS)
+    for tool in tools:
+        original = getattr(tool, "name", None)
+        if not original or original in BLOCKED_TOOLS:
+            continue
+        function = function_name(original)
+        if function in used:
+            function = "mcp_" + function
+        while function in used:
+            function += "_"
+        used.add(function)
+        names[function] = original
+        declarations.append(
+            types.FunctionDeclaration(
+                name=function,
+                description=(getattr(tool, "description", None) or "")[:1024],
+                parameters_json_schema=clean_schema(
+                    getattr(tool, "input_schema", None)
+                    or getattr(tool, "inputSchema", None)
+                    or {"type": "object", "properties": {}}
+                ),
+            )
+        )
+    return declarations + local_declarations(), names
+
+
+def local_declarations() -> list[types.FunctionDeclaration]:
+    """Describes the application's file tools and the question tool."""
+
+    return [
+        types.FunctionDeclaration(
+            name="list_files",
+            description="List the files and folders in the application.",
+            parameters_json_schema={
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Folder or file, relative to the application. Use . for the top folder.",
+                    }
+                },
+            },
+        ),
+        types.FunctionDeclaration(
+            name="read_file",
+            description="Read a text file in the application.",
+            parameters_json_schema={
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        ),
+        types.FunctionDeclaration(
+            name="write_file",
+            description="Create or replace a text file in the application.",
+            parameters_json_schema={
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                },
+                "required": ["path", "content"],
+            },
+        ),
+        types.FunctionDeclaration(
+            name="replace_in_file",
+            description="Replace an exact piece of text in a file.",
+            parameters_json_schema={
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "old": {"type": "string", "description": "The exact text to replace."},
+                    "new": {"type": "string", "description": "The new text."},
+                },
+                "required": ["path", "old", "new"],
+            },
+        ),
+        types.FunctionDeclaration(
+            name="ask_person",
+            description="Ask the person a question with up to four short options.",
+            parameters_json_schema={
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string"},
+                    "options": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["question"],
+            },
+        ),
+    ]
+
+
+def function_name(name: str) -> str:
+    """Makes a name Gemini accepts."""
+
+    cleaned = re.sub(r"[^A-Za-z0-9_]", "_", name)[:64]
+    if not cleaned or not (cleaned[0].isalpha() or cleaned[0] == "_"):
+        cleaned = "tool_" + cleaned
+    return cleaned
+
+
+def clean_schema(value: Any) -> Any:
+    """Removes schema details Gemini does not accept."""
+
+    if not isinstance(value, dict):
+        return {"type": "object", "properties": {}}
+    result: dict[str, Any] = {}
+    for key, item in value.items():
+        if key in (
+            "$schema",
+            "$id",
+            "$defs",
+            "additionalProperties",
+            "title",
+            "default",
+            "examples",
+            "example",
+        ):
+            continue
+        if key == "properties" and isinstance(item, dict):
+            result[key] = {name: clean_schema(schema) for name, schema in item.items()}
+        elif key == "items":
+            result[key] = clean_schema(item)
+        elif key in ("anyOf", "oneOf", "allOf") and isinstance(item, list):
+            result[key] = [clean_schema(schema) for schema in item]
+        else:
+            result[key] = item
+    if "type" not in result:
+        result["type"] = "object"
+    if result["type"] == "object" and "properties" not in result:
+        result["properties"] = {}
+    return result
+
+
+def mcp_result(result: Any) -> dict[str, Any]:
+    """Turns an MCP answer into something Gemini can read."""
+
+    parts: list[str] = []
+    for item in getattr(result, "content", None) or []:
+        if isinstance(item, mcp_types.TextContent):
+            parts.append(item.text)
+        else:
+            try:
+                parts.append(json.dumps(item.model_dump(), ensure_ascii=False))
+            except Exception:
+                parts.append(str(item))
+    text = "\n".join(part for part in parts if part).strip()
+    structured = getattr(result, "structured_content", None)
+    if not text and structured:
+        text = json.dumps(structured, ensure_ascii=False)
+    return {"content": (text or "Done.")[:MAX_TOOL_OUTPUT], "is_error": bool(getattr(result, "is_error", False))}
+
+
+def find_api_error(error: BaseException) -> genai_errors.APIError | None:
+    """Finds the Gemini error within an exception group."""
+
+    if isinstance(error, genai_errors.APIError):
+        return error
+    if isinstance(error, BaseExceptionGroup):
+        for sub_error in error.exceptions:
+            found = find_api_error(sub_error)
+            if found is not None:
+                return found
+    return None
+
+
+def has_cancelled(error: BaseException) -> bool:
+    """Determines whether an exception group holds a cancellation."""
+
+    if isinstance(error, asyncio.CancelledError):
+        return True
+    if isinstance(error, BaseExceptionGroup):
+        return any(has_cancelled(sub_error) for sub_error in error.exceptions)
+    return False
+
+
+def is_secret_file(value: str) -> bool:
+    """Whether a file usually holds a password, key or other secret."""
+
+    name = Path(value).name.lower()
+    return (
+        name == ".env"
+        or name.startswith(".env.")
+        or name in (
+            "credentials",
+            "credentials.json",
+            "id_rsa",
+            "id_ed25519",
+            ".netrc",
+            ".npmrc",
+            ".pypirc",
+            ".git-credentials",
+        )
+        or name.endswith((".pem", ".key", ".p12", ".pfx", ".keystore", ".jks"))
+    )
+
+
+@contextlib.asynccontextmanager
+async def gemini_client(api_key: str) -> AsyncIterator[Any]:
+    """Opens the Gemini client."""
+
+    client = genai.Client(api_key=api_key)
+    async with client.aio as model:
+        yield model
+
+
+@contextlib.asynccontextmanager
+async def mcp_session(url: str) -> AsyncIterator[Any]:
+    """Connects to OfficeBuild's MCP server for one turn."""
+
+    async with streamable_http_client(url) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            yield session

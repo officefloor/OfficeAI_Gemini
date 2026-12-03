@@ -1,0 +1,32 @@
+#!/bin/sh
+# Opens a page in the AI's browser, on the xpra display.
+#
+# The profile is in the AI's own home folder, so sign ins survive a new image.
+# A normal browser window is used, with an address bar, so the person can go to
+# Google AI Studio, create a key, and come back to the sign in page.
+
+set -eu
+
+URL="${1:-http://127.0.0.1:8080/}"
+PROFILE="$HOME/.config/officeai/browser"
+
+# A container removed without Chromium stopping leaves its lock in the profile,
+# which stops the browser opening in the next container.
+mkdir -p "$PROFILE"
+rm -f "$PROFILE/SingletonLock" "$PROFILE/SingletonCookie" "$PROFILE/SingletonSocket"
+
+export DISPLAY=:100
+
+exec chromium \
+	--no-sandbox \
+	--test-type \
+	--disable-dev-shm-usage \
+	--disable-gpu \
+	--no-first-run \
+	--no-default-browser-check \
+	--password-store=basic \
+	--user-data-dir="$PROFILE" \
+	--window-position=0,0 \
+	--window-size=1280,900 \
+	--new-window \
+	"$URL"

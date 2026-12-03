@@ -1,0 +1,246 @@
+"""Tests the Gemini agent, its tools and its limits."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+
+import pytest
+from google.genai import errors as genai_errors
+from google.genai import types
+from mcp import types as mcp_types
+
+from officeai_gemini.agent import (
+    GeminiAgent,
+    clean_schema,
+    find_api_error,
+    has_cancelled,
+    is_secret_file,
+    tool_declarations,
+)
+from officeai_gemini.auth import Auth
+from officeai_gemini.events import EventBus
+from officeai_gemini.questions import QuestionRegistry
+from officeai_gemini.settings import Settings, save_api_key
+
+
+class FakeModels:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    async def generate_content(self, *, model, contents, config):
+        self.calls.append({"model": model, "contents": contents, "config": config})
+        return self.responses.pop(0)
+
+
+class FakeMcp:
+    def __init__(self, tools, results=None):
+        self.tools = tools
+        self.results = results or {}
+        self.calls = []
+
+    async def list_tools(self):
+        return SimpleNamespace(tools=self.tools)
+
+    async def call_tool(self, name, arguments):
+        self.calls.append((name, arguments))
+        result = self.results.get(name)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+def answer(text: str, calls: list[types.FunctionCall] | None = None):
+    parts = [types.Part(text=text)] if text else []
+    for call in calls or []:
+        parts.append(types.Part(function_call=call))
+    return types.GenerateContentResponse(
+        candidates=[types.Candidate(content=types.Content(role="model", parts=parts))]
+    )
+
+
+def model_factory(responses):
+    @asynccontextmanager
+    async def factory(api_key):
+        yield SimpleNamespace(models=FakeModels(responses))
+
+    return factory
+
+
+def mcp_factory(mcp):
+    @asynccontextmanager
+    async def factory(url):
+        yield mcp
+
+    return factory
+
+
+def make_agent(tmp_path, responses, mcp):
+    settings = Settings(
+        home=tmp_path,
+        work=tmp_path / "work",
+        mcp_url="http://officebuild/mcp",
+        name="Gemini",
+        model="gemini-3.8-flash",
+    )
+    save_api_key(settings, "AIza-test-key")
+    events = EventBus()
+    questions = QuestionRegistry(events)
+    finished = []
+    agent = GeminiAgent(
+        settings,
+        Auth(settings),
+        "default",
+        settings.work / "default",
+        events,
+        questions,
+        lambda: finished.append(True),
+        client_factory=model_factory(responses),
+        mcp_factory=mcp_factory(mcp),
+    )
+    (settings.work / "default").mkdir(parents=True)
+    return agent, events, questions, finished
+
+
+def tool(name, schema=None):
+    return SimpleNamespace(
+        name=name,
+        description=f"{name} tool",
+        input_schema=schema or {"type": "object", "properties": {}},
+    )
+
+
+def mcp_result(text: str):
+    return SimpleNamespace(
+        content=[mcp_types.TextContent(type="text", text=text)],
+        structured_content=None,
+        is_error=False,
+    )
+
+
+@pytest.mark.anyio
+async def test_writes_a_file_then_answers(tmp_path):
+    mcp = FakeMcp([tool("build")])
+    agent, events, _, finished = make_agent(
+        tmp_path,
+        [
+            answer("", [types.FunctionCall(name="write_file", args={"path": "index.html", "content": "Hello"}, id="1")]),
+            answer("The page is ready."),
+        ],
+        mcp,
+    )
+
+    await agent.send("Make a page")
+
+    assert (tmp_path / "work" / "default" / "index.html").read_text() == "Hello"
+    assert [(event.name, event.data) for event in events._events] == [
+        ("message", {"text": "The page is ready."}),
+        ("done", {"text": "The page is ready."}),
+    ]
+    assert finished == [True]
+
+
+@pytest.mark.anyio
+async def test_calls_officebuild_tools(tmp_path):
+    mcp = FakeMcp([tool("build", {"type": "object", "properties": {"tests": {"type": "boolean"}}})],
+                  {"build": mcp_result("Built")})
+    agent, events, _, _ = make_agent(
+        tmp_path,
+        [
+            answer("", [types.FunctionCall(name="build", args={"tests": True}, id="1")]),
+            answer("Built and tested."),
+        ],
+        mcp,
+    )
+
+    await agent.send("Build it")
+
+    assert mcp.calls == [("build", {"tests": True})]
+    names = [event.name for event in events._events]
+    assert "tool" in names
+    assert events._events[0].data == {"name": "build", "state": "started"}
+
+
+@pytest.mark.anyio
+async def test_asks_the_person(tmp_path):
+    mcp = FakeMcp([tool("build")])
+    agent, events, questions, _ = make_agent(
+        tmp_path,
+        [
+            answer("", [types.FunctionCall(name="ask_person", args={"question": "Which colour?", "options": ["Blue", "Green"]}, id="1")]),
+            answer("Blue it is."),
+        ],
+        mcp,
+    )
+    listener, _ = events.subscribe()
+    sending = asyncio.create_task(agent.send("Ask me"))
+
+    question = await asyncio.wait_for(listener.get(), timeout=3)
+    assert question.name == "question"
+    assert question.data["text"] == "Which colour?"
+    assert questions.answer(question.data["id"], "Blue")
+    await asyncio.wait_for(sending, timeout=3)
+
+    assert events._events[-1].name == "done"
+
+
+def test_blocked_tools_are_not_given_to_gemini():
+    declarations, names = tool_declarations([tool("build"), tool("deploy"), tool("destroy"), tool("add_user")])
+
+    offered = {declaration.name for declaration in declarations}
+    assert "build" in offered
+    assert "deploy" not in offered
+    assert "destroy" not in offered
+    assert "add_user" not in offered
+    assert {"read_file", "write_file", "ask_person"} <= offered
+    assert names == {"build": "build"}
+
+
+def test_finds_the_gemini_error_in_a_group():
+    error = genai_errors.APIError(503, {})
+
+    assert find_api_error(BaseExceptionGroup("busy", [RuntimeError(), error])) is error
+    assert not has_cancelled(BaseExceptionGroup("busy", [RuntimeError(), error]))
+
+
+def test_recognises_cancellation_in_a_group():
+    assert has_cancelled(BaseExceptionGroup("stopped", [asyncio.CancelledError()]))
+
+
+def test_schema_drops_what_gemini_does_not_accept():
+    schema = clean_schema(
+        {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "additionalProperties": {"type": "string"},
+            "properties": {"name": {"type": "string", "title": "Name", "default": "x"}},
+        }
+    )
+
+    assert schema == {"type": "object", "properties": {"name": {"type": "string"}}}
+
+
+@pytest.mark.anyio
+async def test_file_tools_stay_in_the_application(tmp_path):
+    agent, _, _, _ = make_agent(tmp_path, [], FakeMcp([tool("build")]))
+
+    assert (await agent._local_tool("read_file", {"path": "../outside.txt"}))["error"]
+    assert (await agent._local_tool("read_file", {"path": ".env"}))["error"]
+    assert is_secret_file("credentials.json")
+    assert not is_secret_file("index.html")
+
+
+@pytest.mark.anyio
+async def test_lists_and_replaces_files(tmp_path):
+    agent, _, _, _ = make_agent(tmp_path, [], FakeMcp([tool("build")]))
+    folder = tmp_path / "work" / "default"
+    (folder / "src").mkdir()
+    (folder / "src" / "App.java").write_text("hello", encoding="utf-8")
+
+    listed = await agent._local_tool("list_files", {"path": "."})
+    assert "src/App.java" in listed["files"]
+    changed = await agent._local_tool("replace_in_file", {"path": "src/App.java", "old": "hello", "new": "goodbye"})
+    assert changed["changed"] is True
+    assert (folder / "src" / "App.java").read_text() == "goodbye"
