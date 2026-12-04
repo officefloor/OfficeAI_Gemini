@@ -58,7 +58,7 @@ The rules of OfficeCloud apply here too: see `~/OfficeCloud/CLAUDE.md`. In parti
 * `./run-image.sh` runs it with OfficeAssistant's Docker network, the AI home and `/work`. OfficeAssistant must be running, as it contains OfficeBuild's MCP server.
 * `~/OfficeBootstrap/try.sh --local` starts both through OfficeBootstrap, once this image is built.
 * Tests: `python3 -m venv .venv`, `.venv/bin/pip install -r requirements-dev.txt`, `.venv/bin/python -m pytest`. They use a stand in model and MCP server, so they need no Google account.
-* CI is `.github/workflows/image.yml`. Pushes to `main` publish `edge`. Only a tag `v*` publishes `latest`.
+* CI is `.github/workflows/image.yml`. It builds and tests every push, publishing nothing to the registry. Only `.github/workflows/release.yml`, run by hand, publishes a version and `latest`. It releases the version in `VERSION`, or the version given for a minor or major release, tags the code itself, then moves `VERSION` to the next patch. Never push a `v*` tag by hand. Only releases are published to the registry: to try a change, build the image locally with `./build-image.sh`. Each build of `main` keeps its image as an artifact named with the version in `VERSION`, such as `officeai-gemini-0.1.1`, for 90 days, so OfficeBootstrap's end to end tests can use a version before it is released. Run the Image workflow by hand on `main` to build it again, skipping the tests for speed.
 * Commit directly to `main`, only when asked.
 
 ## Status

@@ -1,8 +1,16 @@
-# Builds the Gemini provider's image, and publishes it to GitHub's container registry.
+# Builds the Gemini provider's image.
 #
-#   Pull request:     build and test, and build the image, publishing nothing
-#   Push to main:     also publish, tagged edge and the commit, never latest
-#   A tag v0.1.0:     also publish, tagged 0.1.0 and latest, which people get
+#   Pull request:     build and test, and build the image, keeping nothing
+#   Push to main:     also keep the image as a build artifact, named with the
+#                     version in VERSION, such as officeai-gemini-0.1.1, so
+#                     OfficeBootstrap's end to end tests use it before release
+#   By hand on main:  the same, to make the artifact again when it has expired.
+#                     Tests may be skipped, for a quick build
+#   Release:          release.yml, run by hand, calls this to publish the
+#                     version and latest to GitHub's container registry
+#
+# Only releases are published to the registry. To try a change on this
+# computer, build the image locally with build-image.sh.
 #
 # The Gemini API SDK and the MCP client come from PyPI.
 
@@ -11,9 +19,23 @@ name: Image
 on:
   push:
     branches: [ main ]
-    tags: [ 'v*' ]
   pull_request:
   workflow_dispatch:
+    inputs:
+      skip_tests:
+        description: 'Skip the tests, for a quick build of the artifact'
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      version:
+        description: 'The version to publish, for a release. Empty keeps the image as an artifact'
+        type: string
+        default: ''
+      ref:
+        description: 'The commit to build'
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -23,13 +45,24 @@ env:
 
 jobs:
   image:
-    name: Build and publish
+    name: Build
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Version
+        id: version
+        env:
+          RELEASE: ${{ inputs.version }}
+        run: |
+          VERSION="${RELEASE:-$(tr -d '[:space:]' < VERSION)}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "artifact=${IMAGE##*/}-$VERSION" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-python@v6
         with:
@@ -43,39 +76,60 @@ jobs:
         run: pip install -r requirements-dev.txt
 
       - name: Test
+        if: ${{ !inputs.skip_tests }}
         run: python -m pytest
 
-      # Intel and ARM, as Apple silicon Macs run ARM containers
-      - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
+
+      # A release is for Intel and ARM, as Apple silicon Macs run ARM containers
+      - uses: docker/setup-qemu-action@v4
+        if: inputs.version
 
       - name: Tags
         id: meta
+        if: inputs.version
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.IMAGE }}
           flavor: latest=false
           tags: |
-            type=semver,pattern={{version}}
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
-            type=edge,branch=main
-            type=sha
+            type=raw,value=${{ inputs.version }}
+            type=raw,value=latest,enable=${{ !contains(inputs.version, '-') }}
 
       - name: Sign in to the registry
-        if: github.event_name != 'pull_request'
+        if: inputs.version
         uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and publish the image
+      - name: Publish the release
+        if: inputs.version
         uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name != 'pull_request' }}
+          push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+
+      # Intel only, as GitHub's runners are Intel
+      - name: Build the image
+        if: ${{ !inputs.version }}
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          tags: ${{ env.IMAGE }}:${{ steps.version.outputs.version }}
+          outputs: type=docker,dest=${{ runner.temp }}/image.tar
+
+      - name: Keep the image of main
+        if: ${{ !inputs.version && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.version.outputs.artifact }}
+          path: ${{ runner.temp }}/image.tar
+          retention-days: 90
+          if-no-files-found: error
