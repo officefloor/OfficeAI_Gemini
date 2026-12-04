@@ -33,7 +33,8 @@ This image has no MCP server of its own.
 * The AI's home is `~/.officefloor/ai/gemini/home`, mounted at `/home/assistant`. It holds the API key, settings and browser profile.
 * `/work` is mounted from `~/.officefloor/dev`, shared with OfficeAssistant. It holds the applications.
 * The API key is only read from the AI's home folder. It is never read from the environment, shown to the model or written to a log.
-* The API takes JSON requests, and the sign in post checks where it came from, so another web site the AI's browser visits cannot call it.
+* The API takes JSON requests and refuses any request with an `Origin` header, and the sign in post checks where it came from, so another web site the AI's browser visits cannot call it.
+* The API sends no words. An error is a bare status, and a failed turn is an `error` event with only a `reason`, as the AI interface says. OfficeAssistant chooses every word the person sees.
 
 ## Signing in
 

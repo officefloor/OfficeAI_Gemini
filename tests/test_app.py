@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from httpx import AsyncClient
 
 from officeai_gemini.app import create_app
+from officeai_gemini.auth import Auth
+from officeai_gemini.session import Session
 from officeai_gemini.settings import read_model, save_api_key
-from support import FakeAgent, QuestionAgent, event_stream, fake_models, next_event
+from support import BrokenAgent, FakeAgent, QuestionAgent, event_stream, fake_models, next_event
 
 
 def client(url: str) -> AsyncClient:
@@ -176,9 +180,40 @@ async def test_answers_a_question(make_settings, live_server):
 
 
 @pytest.mark.anyio
-async def test_message_without_sign_in_is_an_error(make_settings, live_server):
+async def test_message_without_sign_in_is_refused(make_settings, live_server):
     settings = make_settings()
     app = app_for(settings, agent_factory=FakeAgent)
+    with live_server(app) as url:
+        async with client(url) as http:
+            created = await http.post("/api/sessions", json={"application": "default"})
+            assert created.status_code == 201
+            session_id = created.json()["id"]
+            sent = await http.post(f"/api/sessions/{session_id}/messages", json={"text": "hello"})
+            assert sent.status_code == 409
+            assert sent.content == b""
+            deleted = await http.delete(f"/api/sessions/{session_id}")
+            assert deleted.status_code == 204
+
+
+@pytest.mark.anyio
+async def test_signed_out_during_a_turn_is_a_reason(make_settings):
+    settings = make_settings()
+    session = Session("one", "default", settings, Auth(settings), FakeAgent)
+    listener, _ = session.events.subscribe()
+    await session.start()
+    try:
+        await session.send("hello")
+        event = await asyncio.wait_for(listener.get(), timeout=3)
+    finally:
+        await session.delete()
+    assert (event.name, event.data) == ("error", {"reason": "signed_out"})
+
+
+@pytest.mark.anyio
+async def test_an_agent_that_cannot_start_fails(make_settings, live_server):
+    settings = make_settings()
+    save_api_key(settings, "AIza-test-key")
+    app = app_for(settings, agent_factory=BrokenAgent)
     with live_server(app) as url:
         async with client(url) as http:
             created = await http.post("/api/sessions", json={"application": "default"})
@@ -189,7 +224,7 @@ async def test_message_without_sign_in_is_an_error(make_settings, live_server):
                 error = await next_event(stream, "error")
             finally:
                 await stream.aclose()
-            assert "not signed in" in error["message"]
+            assert error == {"reason": "failed"}
 
 
 @pytest.mark.anyio
@@ -265,4 +300,73 @@ async def test_other_applications_are_not_yet_available(make_settings, live_serv
         async with client(url) as http:
             response = await http.post("/api/sessions", json={"application": "other"})
             assert response.status_code == 400
-            assert "first application" in response.json()["message"]
+            assert response.content == b""
+
+
+@pytest.mark.anyio
+async def test_errors_have_no_body(make_settings, live_server):
+    settings = make_settings()
+    save_api_key(settings, "AIza-test-key")
+    app = app_for(settings, agent_factory=FakeAgent)
+    with live_server(app) as url:
+        async with client(url) as http:
+            session_id = (await http.post("/api/sessions", json={})).json()["id"]
+            answers = [
+                (await http.post("/api/sessions", json={"application": "../x"}), 400),
+                (await http.post("/api/sessions", json={"application": 1}), 400),
+                (await http.post(f"/api/sessions/{session_id}/messages", json={"text": " "}), 400),
+                (await http.post(f"/api/sessions/{session_id}/answers", json={"id": "x"}), 400),
+                (await http.post(f"/api/sessions/{session_id}/answers", json={"id": "x", "answer": "Blue"}), 404),
+                (await http.post("/api/model", json={"model": "not-a-model"}), 400),
+                (await http.post("/api/sessions/unknown/messages", json={"text": "hello"}), 404),
+                (await http.post("/api/sessions/unknown/answers", json={"id": "x", "answer": "y"}), 404),
+                (await http.get("/api/sessions/unknown/events"), 404),
+                (await http.delete("/api/sessions/unknown"), 404),
+                (await http.get("/api/unknown"), 404),
+                (
+                    await http.post(
+                        f"/api/sessions/{session_id}/messages",
+                        content='{"text":"hello"}',
+                        headers={"content-type": "text/plain"},
+                    ),
+                    415,
+                ),
+                (
+                    await http.post(
+                        f"/api/sessions/{session_id}/messages",
+                        content="{not json",
+                        headers={"content-type": "application/json"},
+                    ),
+                    415,
+                ),
+            ]
+            for response, status in answers:
+                assert response.status_code == status, response.request.url
+                assert response.content == b"", response.request.url
+
+
+@pytest.mark.anyio
+async def test_api_refuses_web_pages(make_settings, live_server):
+    settings = make_settings()
+    save_api_key(settings, "AIza-test-key")
+    app = app_for(settings, agent_factory=FakeAgent)
+    origin = {"origin": "http://127.0.0.1:8080"}
+    with live_server(app) as url:
+        async with client(url) as http:
+            session_id = (await http.post("/api/sessions", json={})).json()["id"]
+            answers = [
+                await http.get("/api/status", headers=origin),
+                await http.post("/api/signin", headers=origin),
+                await http.post("/api/model", json={"model": "gemini-3.6-flash"}, headers=origin),
+                await http.post("/api/sessions", json={}, headers=origin),
+                await http.post(f"/api/sessions/{session_id}/messages", json={"text": "hi"}, headers=origin),
+                await http.get(f"/api/sessions/{session_id}/events", headers=origin),
+                await http.post(f"/api/sessions/{session_id}/answers", json={"id": "x", "answer": "y"}, headers=origin),
+                await http.delete(f"/api/sessions/{session_id}", headers=origin),
+            ]
+            for response in answers:
+                assert response.status_code == 403, response.request.url
+                assert response.content == b"", response.request.url
+            assert session_id in app.state.office.sessions
+            assert app.state.office.model == "gemini-3.8-flash"
+            assert (await http.get("/api/status")).status_code == 200

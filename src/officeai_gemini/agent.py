@@ -21,7 +21,17 @@ from mcp import types as mcp_types
 from mcp.client.streamable_http import streamable_http_client
 
 from .auth import Auth
-from .events import EventBus
+from .events import (
+    BILLING,
+    BUSY,
+    FAILED,
+    NOT_UNDERSTOOD,
+    SIGNED_OUT,
+    TOO_MANY_STEPS,
+    TOOLS_UNAVAILABLE,
+    UNANSWERED,
+    EventBus,
+)
 from .questions import QuestionCancelled, QuestionRegistry
 from .settings import Settings
 
@@ -41,7 +51,11 @@ McpFactory = Callable[[str], contextlib.AbstractAsyncContextManager[Any]]
 
 
 class AgentError(Exception):
-    """A plain message for the person."""
+    """Ends the turn, for one of the fixed reasons of the interface."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 def build_system_prompt(settings: Settings, application: str, folder: Path) -> str:
@@ -103,16 +117,18 @@ class GeminiAgent:
         key = self._auth.api_key()
         if not key:
             raise RuntimeError("Gemini is not connected")
+        reached_tools = False
         try:
             async with self._client_factory(key) as model:
                 async with self._mcp_factory(self._settings.mcp_url) as mcp:
                     mcp_tools = await load_mcp_tools(mcp)
+                    reached_tools = True
                     answer = await self._run(model, mcp, mcp_tools, text)
             self._events.emit("done", {"text": answer})
         except asyncio.CancelledError:
             raise
         except AgentError as error:
-            self._events.emit("error", {"message": str(error)})
+            self._events.fail(error.reason)
         except BaseExceptionGroup as group:
             if has_cancelled(group):
                 raise
@@ -120,38 +136,35 @@ class GeminiAgent:
             if api_error is not None:
                 self._emit_api_error(api_error)
             else:
-                LOGGER.warning("Gemini could not answer: %s", type(group).__name__)
-                self._events.emit(
-                    "error",
-                    {"message": f"{self._settings.name} could not answer. Check the sign in and try again."},
-                )
+                self._emit_failure(group, reached_tools)
         except genai_errors.APIError as error:
             self._emit_api_error(error)
         except Exception as error:
-            LOGGER.warning("Gemini could not answer: %s", type(error).__name__)
-            self._events.emit(
-                "error",
-                {"message": f"{self._settings.name} could not answer. Check the sign in and try again."},
-            )
+            self._emit_failure(error, reached_tools)
         finally:
             self._on_result()
 
+    def _emit_failure(self, error: BaseException, reached_tools: bool) -> None:
+        """Reports a failure that is not an error from Gemini."""
+
+        if isinstance(error, BaseExceptionGroup):
+            agent_error = find_agent_error(error)
+            if agent_error is not None:
+                self._events.fail(agent_error.reason)
+                return
+        LOGGER.warning("Gemini could not answer: %s", type(error).__name__)
+        if not reached_tools:
+            self._events.fail(TOOLS_UNAVAILABLE)
+        elif not self._auth.is_ready():
+            self._events.fail(SIGNED_OUT)
+        else:
+            self._events.fail(FAILED)
+
     def _emit_api_error(self, error: genai_errors.APIError) -> None:
-        """Shows a plain message for an error from Gemini."""
+        """Reports an error from Gemini, as one of the fixed reasons."""
 
         LOGGER.warning("Gemini answered with error %s", error.code)
-        if error.code == 429:
-            message = "Gemini's free limit is reached. Wait a moment and try again, or use a paid key."
-        elif error.code == 503:
-            message = (
-                "Gemini is busy with that model. Choose a Flash Lite model from the picture menu, "
-                "or try again in a moment."
-            )
-        elif error.code in (401, 403):
-            message = "Gemini did not accept the API key. Sign in again."
-        else:
-            message = f"{self._settings.name} could not answer. Try again."
-        self._events.emit("error", {"message": message})
+        self._events.fail(api_error_reason(error))
 
     async def set_model(self, model: str) -> None:
         """Changes the model, for this conversation and the next one."""
@@ -183,7 +196,7 @@ class GeminiAgent:
             candidate = response.candidates[0] if response.candidates else None
             content = candidate.content if candidate is not None else None
             if content is None or not content.parts:
-                raise AgentError("Gemini did not answer. Try again.")
+                raise AgentError(FAILED)
             self._contents.append(content)
 
             texts = [part.text for part in content.parts if part.text and not part.thought]
@@ -196,7 +209,7 @@ class GeminiAgent:
             calls = [part.function_call for part in content.parts if part.function_call is not None]
             if not calls:
                 if not texts:
-                    raise AgentError("Gemini could not answer that. Try asking another way.")
+                    raise AgentError(NOT_UNDERSTOOD)
                 return last_text
 
             responses: list[types.Part] = []
@@ -211,7 +224,7 @@ class GeminiAgent:
                 )
             self._contents.append(types.Content(role="user", parts=responses))
 
-        raise AgentError("Gemini kept working without finishing. Try again.")
+        raise AgentError(TOO_MANY_STEPS)
 
     async def _call_tool(self, mcp: Any, mcp_names: dict[str, str], call: Any) -> dict[str, Any]:
         name = call.name or ""
@@ -262,7 +275,7 @@ class GeminiAgent:
         try:
             answer = await self._questions.ask(question.strip(), choices)
         except QuestionCancelled:
-            return {"error": "The person did not answer."}
+            raise AgentError(UNANSWERED) from None
         return {"answer": answer}
 
     def _path(self, value: Any) -> Path | None:
@@ -526,6 +539,41 @@ def find_api_error(error: BaseException) -> genai_errors.APIError | None:
             if found is not None:
                 return found
     return None
+
+
+def find_agent_error(error: BaseException) -> AgentError | None:
+    """Finds the reason a turn ended within an exception group."""
+
+    if isinstance(error, AgentError):
+        return error
+    if isinstance(error, BaseExceptionGroup):
+        for sub_error in error.exceptions:
+            found = find_agent_error(sub_error)
+            if found is not None:
+                return found
+    return None
+
+
+def api_error_reason(error: genai_errors.APIError) -> str:
+    """The reason for an error from Gemini.
+
+    A 429 is a rate or a quota of the free tier. Gemini words both alike, so
+    both are busy, as waiting is what helps. Gemini answers 400 for a key it
+    does not accept, and for a free tier that needs billing in the person's
+    country.
+    """
+
+    if error.code in (401, 403):
+        return SIGNED_OUT
+    if error.code in (429, 503):
+        return BUSY
+    if error.code == 400:
+        if "API_KEY_INVALID" in str(error.details):
+            return SIGNED_OUT
+        if error.status == "FAILED_PRECONDITION":
+            return BILLING
+        return NOT_UNDERSTOOD
+    return FAILED
 
 
 def has_cancelled(error: BaseException) -> bool:

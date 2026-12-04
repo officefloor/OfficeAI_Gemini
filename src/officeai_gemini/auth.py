@@ -28,12 +28,6 @@ class Auth:
         return self.api_key() is not None
 
 
-def sign_in_message(auth: Auth) -> str:
-    """Plain words telling the person how to sign in."""
-
-    return "Gemini is not signed in. Open the sign in page and add a Google AI Studio API key."
-
-
 async def verify_api_key(key: str) -> str:
     """Checks a Google AI Studio API key with Gemini.
 

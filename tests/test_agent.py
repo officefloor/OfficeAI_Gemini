@@ -12,7 +12,9 @@ from google.genai import types
 from mcp import types as mcp_types
 
 from officeai_gemini.agent import (
+    MAX_STEPS,
     GeminiAgent,
+    api_error_reason,
     clean_schema,
     find_api_error,
     has_cancelled,
@@ -77,7 +79,7 @@ def mcp_factory(mcp):
     return factory
 
 
-def make_agent(tmp_path, responses, mcp):
+def make_agent(tmp_path, responses, mcp, mcp_factory=mcp_factory):
     settings = Settings(
         home=tmp_path,
         work=tmp_path / "work",
@@ -244,3 +246,125 @@ async def test_lists_and_replaces_files(tmp_path):
     changed = await agent._local_tool("replace_in_file", {"path": "src/App.java", "old": "hello", "new": "goodbye"})
     assert changed["changed"] is True
     assert (folder / "src" / "App.java").read_text() == "goodbye"
+
+
+def unreachable_mcp():
+    @asynccontextmanager
+    async def factory(url):
+        raise ConnectionError("OfficeBuild is not running")
+        yield
+
+    return factory
+
+
+class FailingModels:
+    def __init__(self, error):
+        self.error = error
+
+    async def generate_content(self, *, model, contents, config):
+        raise self.error
+
+
+def failing_model(error):
+    @asynccontextmanager
+    async def factory(api_key):
+        yield SimpleNamespace(models=FailingModels(error))
+
+    return factory
+
+
+def errors_of(events):
+    return [event.data for event in events._events if event.name == "error"]
+
+
+@pytest.mark.parametrize(
+    ("code", "body", "reason"),
+    [
+        (401, {}, "signed_out"),
+        (403, {}, "signed_out"),
+        (400, {"error": {"status": "INVALID_ARGUMENT", "details": [{"reason": "API_KEY_INVALID"}]}}, "signed_out"),
+        (400, {"error": {"status": "FAILED_PRECONDITION"}}, "billing"),
+        (400, {"error": {"status": "INVALID_ARGUMENT"}}, "not_understood"),
+        (429, {"error": {"status": "RESOURCE_EXHAUSTED"}}, "busy"),
+        (503, {}, "busy"),
+        (500, {}, "failed"),
+    ],
+)
+def test_gemini_errors_have_reasons(code, body, reason):
+    assert api_error_reason(genai_errors.APIError(code, body)) == reason
+
+
+@pytest.mark.anyio
+async def test_a_gemini_error_is_a_reason_without_words(tmp_path):
+    agent, events, _, finished = make_agent(tmp_path, [], FakeMcp([tool("build")]))
+    agent._client_factory = failing_model(genai_errors.APIError(503, {}))
+
+    await agent.send("Make a page")
+
+    assert errors_of(events) == [{"reason": "busy"}]
+    assert finished == [True]
+
+
+@pytest.mark.anyio
+async def test_unreachable_tools_are_a_reason(tmp_path):
+    agent, events, _, finished = make_agent(tmp_path, [answer("Hello")], FakeMcp([]), unreachable_mcp())
+
+    await agent.send("Make a page")
+
+    assert errors_of(events) == [{"reason": "tools_unavailable"}]
+    assert finished == [True]
+
+
+@pytest.mark.anyio
+async def test_too_many_steps_is_a_reason(tmp_path):
+    call = types.FunctionCall(name="list_files", args={"path": "."}, id="1")
+    agent, events, _, _ = make_agent(tmp_path, [answer("", [call]) for _ in range(MAX_STEPS)], FakeMcp([]))
+
+    await agent.send("Keep going")
+
+    assert errors_of(events) == [{"reason": "too_many_steps"}]
+
+
+@pytest.mark.anyio
+async def test_an_empty_answer_is_not_understood(tmp_path):
+    thought = types.Content(role="model", parts=[types.Part(thought=True, text="hmm")])
+    response = types.GenerateContentResponse(candidates=[types.Candidate(content=thought)])
+    agent, events, _, _ = make_agent(tmp_path, [response], FakeMcp([]))
+
+    await agent.send("Say nothing")
+
+    assert errors_of(events) == [{"reason": "not_understood"}]
+
+
+@pytest.mark.anyio
+async def test_no_answer_from_gemini_fails(tmp_path):
+    agent, events, _, _ = make_agent(tmp_path, [types.GenerateContentResponse(candidates=[])], FakeMcp([]))
+
+    await agent.send("Hello")
+
+    assert errors_of(events) == [{"reason": "failed"}]
+
+
+@pytest.mark.anyio
+async def test_an_unexpected_failure_fails(tmp_path):
+    agent, events, _, _ = make_agent(tmp_path, [], FakeMcp([]))
+    agent._client_factory = failing_model(ValueError("broken"))
+
+    await agent.send("Hello")
+
+    assert errors_of(events) == [{"reason": "failed"}]
+
+
+@pytest.mark.anyio
+async def test_an_unanswered_question_is_a_reason(tmp_path):
+    ask = types.FunctionCall(name="ask_person", args={"question": "Which colour?"}, id="1")
+    agent, events, questions, _ = make_agent(tmp_path, [answer("", [ask]), answer("Never")], FakeMcp([]))
+    listener, _ = events.subscribe()
+    sending = asyncio.create_task(agent.send("Ask me"))
+
+    question = await asyncio.wait_for(listener.get(), timeout=3)
+    assert question.name == "question"
+    questions.cancel_all()
+    await asyncio.wait_for(sending, timeout=3)
+
+    assert errors_of(events) == [{"reason": "unanswered"}]

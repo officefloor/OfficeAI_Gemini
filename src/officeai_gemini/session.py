@@ -9,8 +9,8 @@ from dataclasses import replace
 from typing import Protocol
 
 from .agent import GeminiAgent
-from .auth import Auth, sign_in_message
-from .events import EventBus
+from .auth import Auth
+from .events import FAILED, SIGNED_OUT, EventBus
 from .questions import QuestionRegistry
 from .settings import Settings
 
@@ -125,7 +125,7 @@ class Session:
                 if text is None:
                     return
                 if not self.auth.is_ready():
-                    self.events.emit("error", {"message": sign_in_message(self.auth)})
+                    self.events.fail(SIGNED_OUT)
                     continue
                 try:
                     await self._ensure_agent()
@@ -138,10 +138,7 @@ class Session:
                     raise
                 except Exception as error:
                     LOGGER.warning("Gemini could not run: %s", type(error).__name__)
-                    self.events.emit(
-                        "error",
-                        {"message": f"{self.settings.name} could not start. Check the sign in and try again."},
-                    )
+                    self.events.fail(SIGNED_OUT if not self.auth.is_ready() else FAILED)
                     await self._stop_agent()
         finally:
             await self._stop_agent()

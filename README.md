@@ -86,7 +86,11 @@ The image implements interface version 1:
 
 The first version works on the first application, `default`, because OfficeBuild's MCP server runs in that folder.
 
-The API takes JSON requests. This stops another web site the AI's browser visits from sending a form to the API. The sign in page is the only form post, and it refuses a post from another web site.
+The API takes JSON requests, and refuses any request with an `Origin` header with `403`. OfficeAssistant calls from its server, so sends none. This stops a web site the AI's browser visits from driving the AI. The sign in page is the only form post, and it refuses a post from another web site.
+
+An error answers a bare status with no body: `400` for a missing or invalid value, `404` for an unknown session or question, `409` for a message while Gemini is not signed in, and `415` for a body that is not JSON.
+A turn that fails sends the `error` event with only a `reason`, such as `busy` or `signed_out`. OfficeAssistant chooses every word the person sees.
+Gemini's `429` is a rate or a free tier quota, worded alike, so both are `busy`.
 
 ## Settings
 

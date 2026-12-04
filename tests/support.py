@@ -62,6 +62,25 @@ class QuestionAgent:
         return None
 
 
+class BrokenAgent:
+    """Cannot start, as when Gemini cannot be reached."""
+
+    def __init__(self, session: Session) -> None:
+        self.session = session
+
+    async def start(self) -> None:
+        raise RuntimeError("cannot start")
+
+    async def send(self, text: str) -> None:
+        return None
+
+    async def set_model(self, model: str) -> None:
+        return None
+
+    async def stop(self) -> None:
+        return None
+
+
 async def event_stream(client: AsyncClient, url: str) -> AsyncIterator[tuple[str, dict[str, Any]]]:
     """Reads server sent events as (name, data)."""
 

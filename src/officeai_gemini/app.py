@@ -15,12 +15,14 @@ from urllib.parse import parse_qs, urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .auth import Auth, verify_api_key
 from .events import format_event
 from .models import list_models
 from .redact import register_secret
-from .session import AgentFactory, Session
+from .session import AgentFactory, Session, SessionClosed
 from .settings import (
     AGENT_IMAGE,
     MODEL_ID,
@@ -146,12 +148,10 @@ class AppState:
         """Starts a new session."""
 
         if not APPLICATION.fullmatch(application):
-            raise HTTPException(status_code=400, detail="The application name is not valid.")
+            raise HTTPException(status_code=400)
         if application != "default":
-            raise HTTPException(
-                status_code=400,
-                detail="This first version works on your first application, default.",
-            )
+            # This first version works on the first application only.
+            raise HTTPException(status_code=400)
         session = Session(
             session_id=uuid.uuid4().hex,
             application=application,
@@ -167,11 +167,15 @@ class AppState:
     def get_session(self, session_id: str) -> Session | None:
         return self.sessions.get(session_id)
 
-    async def delete_session(self, session_id: str) -> None:
+    async def delete_session(self, session_id: str) -> bool:
+        """Ends a session, answering whether there was one."""
+
         async with self._lock:
             session = self.sessions.pop(session_id, None)
-        if session is not None:
-            await session.delete()
+        if session is None:
+            return False
+        await session.delete()
+        return True
 
     async def close(self) -> None:
         """Ends every session, as the container is stopping."""
@@ -204,10 +208,14 @@ def create_app(
 
     app = FastAPI(title="OfficeAssistant Gemini", version=INTERFACE_VERSION, lifespan=lifespan)
     app.state.office = state
+    app.add_middleware(RefuseWebPages)
 
-    @app.exception_handler(HTTPException)
-    async def http_error(request: Request, error: HTTPException) -> JSONResponse:
-        return JSONResponse({"message": error.detail}, status_code=error.status_code)
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error(request: Request, error: StarletteHTTPException) -> Response:
+        if is_api(request.url.path):
+            # The status alone says what went wrong. OfficeAssistant chooses the words.
+            return Response(status_code=error.status_code, headers=error.headers)
+        return JSONResponse({"message": error.detail}, status_code=error.status_code, headers=error.headers)
 
     @app.get("/api/status")
     async def status() -> dict[str, Any]:
@@ -223,11 +231,11 @@ def create_app(
         body = await json_body(request)
         model = body.get("model") if isinstance(body, dict) else None
         if not isinstance(model, str) or not MODEL_ID.fullmatch(model):
-            raise HTTPException(status_code=400, detail="That model is not available.")
+            raise HTTPException(status_code=400)
         try:
             await state.set_model(model)
         except ValueError:
-            raise HTTPException(status_code=400, detail="That model is not available.") from None
+            raise HTTPException(status_code=400) from None
         return Response(status_code=202)
 
     @app.post("/api/sessions")
@@ -235,7 +243,7 @@ def create_app(
         body = await json_body(request)
         application = body.get("application", "default") if isinstance(body, dict) else "default"
         if not isinstance(application, str):
-            raise HTTPException(status_code=400, detail="The application must be named as text.")
+            raise HTTPException(status_code=400)
         session = await state.create_session(application)
         return JSONResponse({"id": session.id}, status_code=201)
 
@@ -245,8 +253,14 @@ def create_app(
         body = await json_body(request)
         text = body.get("text") if isinstance(body, dict) else None
         if not isinstance(text, str) or not text.strip():
-            raise HTTPException(status_code=400, detail="There is nothing to send.")
-        await session.send(text)
+            raise HTTPException(status_code=400)
+        if not state.auth.is_ready():
+            # Refused before it is sent, so the person signs in first.
+            raise HTTPException(status_code=409)
+        try:
+            await session.send(text)
+        except SessionClosed:
+            raise HTTPException(status_code=404) from None
         return Response(status_code=202)
 
     @app.get("/api/sessions/{session_id}/events")
@@ -289,14 +303,15 @@ def create_app(
         question_id = body.get("id") if isinstance(body, dict) else None
         text = body.get("answer") if isinstance(body, dict) else None
         if not isinstance(question_id, str) or not isinstance(text, str) or not text.strip():
-            raise HTTPException(status_code=400, detail="An answer is needed.")
+            raise HTTPException(status_code=400)
         if not session.questions.answer(question_id, text):
-            raise HTTPException(status_code=404, detail="That question is no longer waiting for an answer.")
+            raise HTTPException(status_code=404)
         return Response(status_code=202)
 
     @app.delete("/api/sessions/{session_id}")
     async def delete_session(session_id: str) -> Response:
-        await state.delete_session(session_id)
+        if not await state.delete_session(session_id):
+            raise HTTPException(status_code=404)
         return Response(status_code=204)
 
     @app.get("/", response_class=HTMLResponse)
@@ -337,31 +352,58 @@ def create_app(
     return app
 
 
+def is_api(path: str) -> bool:
+    """Whether a path is part of the agent interface."""
+
+    return path == "/api" or path.startswith("/api/")
+
+
+class RefuseWebPages:
+    """Refuses every API request from a web page, with 403.
+
+    OfficeAssistant calls from its server, so sends no Origin header. A page the
+    AI's own browser visits always sends one, so it cannot drive the AI.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if (
+            scope["type"] == "http"
+            and is_api(scope["path"])
+            and any(name.lower() == b"origin" for name, _ in scope["headers"])
+        ):
+            await Response(status_code=403)(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
 def session_or_404(state: AppState, session_id: str) -> Session:
     session = state.get_session(session_id)
     if session is None:
-        raise HTTPException(status_code=404, detail="There is no such session.")
+        raise HTTPException(status_code=404)
     return session
 
 
 async def json_body(request: Request) -> Any:
     """Reads a JSON body.
 
-    JSON is required, so another web site the AI's browser visits cannot send a
-    form to the API. A cross site JSON request needs a CORS check this server
+    A body must be JSON, so another web site the AI's browser visits cannot send
+    a form to the API. A cross site JSON request needs a CORS check this server
     never grants.
     """
 
-    content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
-    if content_type != "application/json":
-        raise HTTPException(status_code=415, detail="The request must be JSON.")
     raw = await request.body()
     if not raw.strip():
         return {}
+    content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    if content_type != "application/json":
+        raise HTTPException(status_code=415)
     try:
         return json.loads(raw)
     except ValueError:
-        raise HTTPException(status_code=400, detail="The request is not valid JSON.") from None
+        raise HTTPException(status_code=415) from None
 
 
 def check_sign_in_origin(request: Request) -> None:

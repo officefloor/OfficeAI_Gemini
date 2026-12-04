@@ -8,6 +8,19 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
+SIGNED_OUT = "signed_out"
+BILLING = "billing"
+BUSY = "busy"
+TOO_MANY_STEPS = "too_many_steps"
+NOT_UNDERSTOOD = "not_understood"
+UNANSWERED = "unanswered"
+TOOLS_UNAVAILABLE = "tools_unavailable"
+FAILED = "failed"
+
+REASONS = frozenset(
+    {SIGNED_OUT, BILLING, BUSY, TOO_MANY_STEPS, NOT_UNDERSTOOD, UNANSWERED, TOOLS_UNAVAILABLE, FAILED}
+)
+
 
 @dataclass(frozen=True)
 class Event:
@@ -47,6 +60,11 @@ class EventBus:
                 listener.put_nowait(event)
             except asyncio.QueueFull:
                 self._subscribers.discard(listener)
+
+    def fail(self, reason: str) -> None:
+        """Ends the turn with an error event, for one of the fixed reasons."""
+
+        self.emit("error", {"reason": reason if reason in REASONS else FAILED})
 
     def subscribe(self, after_id: int | None = None) -> tuple[asyncio.Queue[Event | None], list[Event]]:
         """Starts a listener, with the events it has not seen yet."""
