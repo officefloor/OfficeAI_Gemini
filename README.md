@@ -84,7 +84,7 @@ The image implements interface version 1:
 | `POST /api/sessions/{id}/answers` | Answers a question |
 | `DELETE /api/sessions/{id}` | Ends the session |
 
-The first version works on the first application, `default`, because OfficeBuild's MCP server runs in that folder.
+It works in the application each session names, the project the person works on. OfficeAssistant starts OfficeBuild's MCP server again in that project whenever the person chooses another, and starts a new session.
 
 The API takes JSON requests, and refuses any request with an `Origin` header with `403`. OfficeAssistant calls from its server, so sends none. This stops a web site the AI's browser visits from driving the AI. The sign in page is the only form post, and it refuses a post from another web site.
 

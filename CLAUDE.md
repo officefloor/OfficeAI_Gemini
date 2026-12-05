@@ -55,6 +55,7 @@ The rules of OfficeCloud apply here too: see `~/OfficeCloud/CLAUDE.md`. In parti
 
 ## Building
 
+* `build-local.sh` builds this repository and puts what it makes where local development takes it from, running no tests. `test-local.sh` runs its tests, against every part as built locally. OfficeBootstrap's `build-all.sh` runs them for every repository, in order, so how this repository builds and tests is decided here, in these two scripts.
 * `./build-image.sh` builds `ghcr.io/officefloor/officeai-gemini:local`.
 * `./run-image.sh` runs it with OfficeAssistant's Docker network, the AI home and `/work`. OfficeAssistant must be running, as it contains OfficeBuild's MCP server.
 * `~/OfficeBootstrap/try.sh --local` starts both through OfficeBootstrap, once this image is built.
@@ -66,5 +67,5 @@ The rules of OfficeCloud apply here too: see `~/OfficeCloud/CLAUDE.md`. In parti
 
 The image implements interface version 1, with the Gemini API, OfficeBuild's MCP tools, a safe set of application file tools, its own browser and xpra display, and its own home folder.
 It offers the free tier models, and keeps the person's chosen model.
-The first version works on the first application, `default`.
+It works in the application each session names, the project the person works on in OfficeAssistant.
 OfficeAssistant's prompt area now uses this interface. Next is publishing the first image, and the AI container entry in OfficeBootstrap's published configuration.

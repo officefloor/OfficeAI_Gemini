@@ -293,14 +293,17 @@ async def test_sign_in_rejects_another_site(make_settings, live_server):
 
 
 @pytest.mark.anyio
-async def test_other_applications_are_not_yet_available(make_settings, live_server):
+async def test_works_in_the_application_named(make_settings, live_server):
     settings = make_settings()
     app = app_for(settings)
     with live_server(app) as url:
         async with client(url) as http:
-            response = await http.post("/api/sessions", json={"application": "other"})
-            assert response.status_code == 400
-            assert response.content == b""
+            created = await http.post("/api/sessions", json={"application": "cake-orders"})
+            assert created.status_code == 201
+            assert (settings.work / "cake-orders").is_dir()
+            refused = await http.post("/api/sessions", json={"application": "../other"})
+            assert refused.status_code == 400
+            assert refused.content == b""
 
 
 @pytest.mark.anyio

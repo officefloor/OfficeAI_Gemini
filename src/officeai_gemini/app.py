@@ -149,9 +149,6 @@ class AppState:
 
         if not APPLICATION.fullmatch(application):
             raise HTTPException(status_code=400)
-        if application != "default":
-            # This first version works on the first application only.
-            raise HTTPException(status_code=400)
         session = Session(
             session_id=uuid.uuid4().hex,
             application=application,
