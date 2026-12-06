@@ -15,10 +15,12 @@ from officeai_gemini.agent import (
     MAX_STEPS,
     GeminiAgent,
     api_error_reason,
+    build_system_prompt,
     clean_schema,
     find_api_error,
     has_cancelled,
     is_secret_file,
+    read_guide,
     tool_declarations,
 )
 from officeai_gemini.auth import Auth
@@ -142,6 +144,36 @@ async def test_writes_a_file_then_answers(tmp_path):
         ("done", {"text": "The page is ready."}),
     ]
     assert finished == [True]
+
+
+@pytest.mark.anyio
+async def test_gives_the_guide_once_for_the_conversation(tmp_path):
+    models = FakeModels([answer("What does your business do?"), answer("Who will use it?")])
+
+    @asynccontextmanager
+    async def factory(api_key):
+        yield SimpleNamespace(models=models)
+
+    agent, _, _, _ = make_agent(tmp_path, [], FakeMcp([tool("build")]))
+    agent._client_factory = factory
+    guide = tmp_path / "work" / "default" / "AGENTS.md"
+    guide.write_text("# Guide\n\nAsk the questions before building.\n")
+
+    await agent.send("Ask me your first question.")
+    # Changed in the conversation, which keeps the guide it started with
+    guide.write_text("# Guide\n\nSomething else.\n")
+    await agent.send("We bake cakes.")
+
+    first, second = (call["config"].system_instruction for call in models.calls)
+    assert "Ask the questions before building." in first
+    assert "There is no need to read it again." in first
+    assert second == first
+
+
+def test_without_a_guide_says_nothing_of_one(tmp_path):
+    assert read_guide(tmp_path) is None
+    settings = Settings(home=tmp_path, work=tmp_path, mcp_url="http://officebuild/mcp", name="Gemini", model="m")
+    assert "<guide>" not in build_system_prompt(settings, "default", tmp_path, None)
 
 
 @pytest.mark.anyio

@@ -33,6 +33,8 @@ It may not deploy or remove an application, or add users. Those tools are never 
 
 Every file tool resolves the path first. A link inside the application cannot reach the AI's own home. Files that usually hold secrets, such as `.env`, keys and credentials, are refused. OfficeBuild gives the person its own page for those.
 
+The application's guide, `AGENTS.md` at its root, is read once as each session starts, and given to Gemini with its instructions for the whole session. So it is never read again in it, and the instructions stay the same, which Gemini can cache. OfficeAssistant starts a new session for each stage of a change, whose guide differs.
+
 The MCP server is OfficeBuild's, in OfficeAssistant's container. This image has no MCP server of its own.
 
 ## The person's folders

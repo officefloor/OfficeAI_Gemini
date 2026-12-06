@@ -46,6 +46,9 @@ MAX_READ_BYTES = 1024 * 1024
 MAX_LISTED = 500
 MAX_TOOL_OUTPUT = 20_000
 
+GUIDE_FILE = "AGENTS.md"
+MAX_GUIDE_BYTES = 64 * 1024
+
 ClientFactory = Callable[[str], contextlib.AbstractAsyncContextManager[Any]]
 McpFactory = Callable[[str], contextlib.AbstractAsyncContextManager[Any]]
 
@@ -58,10 +61,23 @@ class AgentError(Exception):
         self.reason = reason
 
 
-def build_system_prompt(settings: Settings, application: str, folder: Path) -> str:
-    """What the agent is told about its work."""
+def read_guide(folder: Path) -> str | None:
+    """The application's guide, AGENTS.md at its root, or None when it has none."""
 
-    return f"""You are {settings.name}, the AI in OfficeAssistant. You help a small business owner, who may not be technical, build and improve their online presence.
+    try:
+        with (folder / GUIDE_FILE).open("rb") as file:
+            data = file.read(MAX_GUIDE_BYTES + 1)
+    except OSError:
+        return None
+    text = data[:MAX_GUIDE_BYTES].decode("utf-8", "replace").strip()
+    return text or None
+
+
+def build_system_prompt(settings: Settings, application: str, folder: Path, guide: str | None = None) -> str:
+    """What the agent is told about its work, with the application's guide as
+    the conversation started, so it is never read again in it."""
+
+    prompt = f"""You are {settings.name}, the AI in OfficeAssistant. You help a small business owner, who may not be technical, build and improve their online presence.
 
 You work on the application "{application}", in the folder {folder}. Read and change the application only there. Use list_files, read_file, write_file and replace_in_file for its files.
 
@@ -71,12 +87,21 @@ Never deploy, remove or publish the application, and never add its users. The pe
 
 Never ask the person for a password or a secret. OfficeBuild shows its own page when it needs one. Never read or change .env files, or files that hold passwords or keys.
 
-When a choice matters, ask the person with ask_person. Give short, plain options. Do not decide for them.
+When a choice between a few options matters, ask the person with ask_person. Give short, plain options. Do not decide for them. Ask an open question, such as the questions of a change, in your answer, and wait for the reply.
 
-Before you say a change is finished, run the check tool and tell the person what happened.
+Once you have changed the application, run the check tool before you say the change is finished, and tell the person what happened.
 
 Use short, plain sentences. Say what you did and what the person can do next. Do not mention Gemini, the Gemini API, MCP, tool names or other technical details. Do not say you are an AI model. You are {settings.name}, helping with their business.
 """
+    if guide:
+        prompt += f"""
+The application's guide, {GUIDE_FILE} at its root, follows, as it was when this conversation started. Follow it. It says how to work at each stage of a change, such as asking its questions before anything is built. There is no need to read it again.
+
+<guide>
+{guide}
+</guide>
+"""
+    return prompt
 
 
 class GeminiAgent:
@@ -104,6 +129,9 @@ class GeminiAgent:
         self._client_factory = client_factory or gemini_client
         self._mcp_factory = mcp_factory or mcp_session
         self._contents: list[types.Content] = []
+        # Made once, with the guide, so the whole conversation keeps the same
+        # instructions, which Gemini can then cache
+        self._system_prompt: str | None = None
         self._stopping = False
 
     async def start(self) -> None:
@@ -178,8 +206,12 @@ class GeminiAgent:
 
     async def _run(self, model: Any, mcp: Any, mcp_tools: Any, text: str) -> str:
         declarations, mcp_names = tool_declarations(mcp_tools)
+        if self._system_prompt is None:
+            self._system_prompt = build_system_prompt(
+                self._settings, self._application, self._folder, read_guide(self._folder)
+            )
         config = types.GenerateContentConfig(
-            system_instruction=build_system_prompt(self._settings, self._application, self._folder),
+            system_instruction=self._system_prompt,
             tools=[types.Tool(function_declarations=declarations)],
             temperature=0.2,
             max_output_tokens=16384,
