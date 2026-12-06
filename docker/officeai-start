@@ -17,6 +17,14 @@ STATUS="http://127.0.0.1:8080/api/status"
 python -m officeai_gemini &
 server=$!
 
+# The display holds little memory, as a small business laptop has little:
+# * Its virtual screen is big enough for two 4K screens side by side, or one 5K
+#   screen. xpra's own is half as big again, and memory is held for all of it.
+# * Windows are sent as pictures, not video. The display never leaves this
+#   computer, so video saves nothing, and its encoder held over 600 MB.
+# * Sound, printing and the webcam are not used.
+XVFB='Xvfb -screen 0 7680x2880x24 +extension GLX +extension RANDR +extension RENDER +extension Composite -extension DOUBLE-BUFFER -nolisten tcp -noreset -auth $XAUTHORITY'
+
 # Then the display, once the interface answers
 (
 	while ! curl --fail --silent --output /dev/null "$STATUS"; do
@@ -24,7 +32,9 @@ server=$!
 	done
 	while true; do
 		xpra start :100 --daemon=no --bind-tcp=0.0.0.0:14500 --tcp-auth=none \
-			--mdns=no --notifications=no || true
+			--mdns=no --notifications=no \
+			--video-encoders=none --pulseaudio=no --speaker=off --microphone=off \
+			--printing=no --webcam=no --xvfb="$XVFB" || true
 		sleep 2
 	done
 ) &
