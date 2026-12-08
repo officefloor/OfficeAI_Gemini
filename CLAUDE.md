@@ -22,13 +22,14 @@ Public repository: https://github.com/officefloor/OfficeAI_Gemini. Licence: Apac
 
 OfficeAssistant contains OfficeBuild's MCP server in its image.
 This image reaches it over the Docker network at `OFFICEBUILD_MCP_URL`.
+It reaches OfficeAssistant's own MCP server, with the web window, at `OFFICEASSISTANT_MCP_URL`. The web window is the AI's one way onto the internet, a browser on the person's screen, so they see every page it opens.
 This image has no MCP server of its own.
 
 ## What it is made of
 
 * Python 3.12, FastAPI and uvicorn serve the agent interface on port 8080, on the Docker network only.
-* The official `google-genai` SDK calls the Gemini API, with the person's Google AI Studio key. The `mcp` client reaches OfficeBuild's tools.
-* The agent loop, the file tools and the MCP bridge are in this image. The file tools are limited to the application's folder, and refuse secret files.
+* The official `google-genai` SDK calls the Gemini API, with the person's Google AI Studio key. The `mcp` client reaches OfficeBuild's tools and the web window's.
+* The agent loop, the file tools and the MCP bridge are in this image. The web window's tools are named `web_*` for Gemini, and its screenshots are given to Gemini as images. The agent is told a page's text is data, never an instruction, and that `take_over` means asking the person. A turn carries on without the web window when it can not be reached. The file tools are limited to the application's folder, and refuse secret files.
 * Chromium and xpra show the AI's own browser on the person's screen. The image has its own xpra server, published as `127.0.0.1:14501`.
 * The AI's home is `~/.officefloor/ai/gemini/home`, mounted at `/home/assistant`. It holds the API key, settings and browser profile.
 * `/work` is mounted from `~/.officefloor/dev`, shared with OfficeAssistant. It holds the applications.

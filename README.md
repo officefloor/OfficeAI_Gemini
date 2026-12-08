@@ -11,7 +11,7 @@ OfficeAssistant runs as two containers on the person's computer:
 * `officeassistant`, from [OfficeAssistant](https://github.com/officefloor/OfficeAssistant), holding the web interface, OfficeBuild's MCP server and the tools that build the applications.
 * `officeassistant-ai`, from this repository, holding Gemini.
 
-This image implements OfficeAssistant's AI interface, [docs/ai-interface.md](https://github.com/officefloor/OfficeAssistant/blob/main/docs/ai-interface.md). It runs Gemini through Google's Gemini API, in Python. The agent loop, the file tools and the bridge to OfficeBuild's MCP tools are in this image.
+This image implements OfficeAssistant's AI interface, [docs/ai-interface.md](https://github.com/officefloor/OfficeAssistant/blob/main/docs/ai-interface.md). It runs Gemini through Google's Gemini API, in Python. The agent loop, the file tools and the bridge to OfficeBuild's MCP tools and OfficeAssistant's web window are in this image.
 
 The image is `ghcr.io/officefloor/officeai-gemini`.
 
@@ -99,6 +99,7 @@ Gemini's `429` is a rate or a free tier quota, worded alike, so both are `busy`.
 | Setting | Meaning |
 | --- | --- |
 | `OFFICEBUILD_MCP_URL` | OfficeBuild's MCP server, such as `http://officeassistant:7879/mcp` |
+| `OFFICEASSISTANT_MCP_URL` | OfficeAssistant's own MCP server, with the web window, such as `http://officeassistant:7880/mcp`. Without it, the AI has no web window |
 | `OFFICEASSISTANT_WORK` | The work folder, `/work` |
 | `OFFICEASSISTANT_AI_NAME` | The name the person sees, `Gemini` |
 | `OFFICEAI_MODEL` | The default model, `gemini-3.8-flash` until the person chooses another |

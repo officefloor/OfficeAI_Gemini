@@ -72,6 +72,8 @@ class Settings:
     mcp_url: str
     name: str
     model: str
+    # OfficeAssistant's own MCP server, with the web window, or None when not given
+    web_mcp_url: str | None = None
 
     @classmethod
     def from_environment(cls) -> "Settings":
@@ -86,6 +88,7 @@ class Settings:
             mcp_url=os.environ.get("OFFICEBUILD_MCP_URL", DEFAULT_MCP_URL),
             name=os.environ.get("OFFICEASSISTANT_AI_NAME", DEFAULT_NAME),
             model=model,
+            web_mcp_url=os.environ.get("OFFICEASSISTANT_MCP_URL", "").strip() or None,
         )
 
     @property
