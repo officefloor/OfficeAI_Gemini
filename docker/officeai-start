@@ -18,12 +18,14 @@ python -m officeai_gemini &
 server=$!
 
 # The display holds little memory, as a small business laptop has little:
-# * Its virtual screen is big enough for two 4K screens side by side, or one 5K
-#   screen. xpra's own is half as big again, and memory is held for all of it.
+# * Its virtual screen is big enough for two 4K screens side by side, or one
+#   above the other, the largest xpra allows. Clicks and menus work only on the
+#   virtual screen. xpra's own is half as big again, and memory is held for all
+#   of it.
 # * Windows are sent as pictures, not video. The display never leaves this
 #   computer, so video saves nothing, and its encoder held over 600 MB.
 # * Sound, printing and the webcam are not used.
-XVFB='Xvfb -screen 0 7680x2880x24 +extension GLX +extension RANDR +extension RENDER +extension Composite -extension DOUBLE-BUFFER -nolisten tcp -noreset -auth $XAUTHORITY'
+XVFB='Xvfb -screen 0 7680x4320x24 +extension GLX +extension RANDR +extension RENDER +extension Composite -extension DOUBLE-BUFFER -nolisten tcp -noreset -auth $XAUTHORITY'
 
 # Then the display, once the interface answers
 (
