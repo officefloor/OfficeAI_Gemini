@@ -1,28 +1,21 @@
 version: 2
-# Weekly, Monday morning in Perth. Minor and patch updates come together in one
-# pull request for each ecosystem. Major updates come on their own, so one that
-# breaks does not hold back the rest.
+# Daily, with a single pull request open at a time for each ecosystem: each
+# update is tested on its own against the current main and auto-merged when CI
+# passes (dependabot-auto-merge.yml). One that fails stays open, holding back
+# later updates until resolved, and is raised daily in an issue
+# (dependabot-blocked.yml).
 updates:
 - package-ecosystem: docker
   directory: "/"
   schedule:
-    interval: weekly
-    day: monday
+    interval: daily
     time: "06:00"
     timezone: Australia/Perth
-  groups:
-    docker-minor-and-patch:
-      update-types:
-      - minor
-      - patch
+  open-pull-requests-limit: 1
 - package-ecosystem: github-actions
   directory: "/"
   schedule:
-    interval: weekly
-    day: monday
+    interval: daily
     time: "06:00"
     timezone: Australia/Perth
-  groups:
-    github-actions:
-      patterns:
-      - "*"
+  open-pull-requests-limit: 1
