@@ -1,0 +1,28 @@
+version: 2
+# Weekly, Monday morning in Perth. Minor and patch updates come together in one
+# pull request for each ecosystem. Major updates come on their own, so one that
+# breaks does not hold back the rest.
+updates:
+- package-ecosystem: docker
+  directory: "/"
+  schedule:
+    interval: weekly
+    day: monday
+    time: "06:00"
+    timezone: Australia/Perth
+  groups:
+    docker-minor-and-patch:
+      update-types:
+      - minor
+      - patch
+- package-ecosystem: github-actions
+  directory: "/"
+  schedule:
+    interval: weekly
+    day: monday
+    time: "06:00"
+    timezone: Australia/Perth
+  groups:
+    github-actions:
+      patterns:
+      - "*"
