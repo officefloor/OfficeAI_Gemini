@@ -3,7 +3,7 @@
 #
 # Build with ./build-image.sh, which tags it ghcr.io/officefloor/officeai-gemini:local.
 
-FROM python:3.12-slim-bookworm
+FROM python:3.15-slim-bookworm
 
 LABEL org.opencontainers.image.title="OfficeAI Gemini" \
       org.opencontainers.image.description="Gemini as OfficeAssistant's AI, with its own browser and home folder" \
