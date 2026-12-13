@@ -21,7 +21,7 @@ Google AI Studio gives a free API key without billing. The free tier covers Flas
 
 Google may use free tier content to improve its products. For customer data, use a paid key. The sign in page says this plainly.
 
-The image asks Gemini which models the key can use. It offers the configured free models first, and the other conversation models when Google renames them. The models are not shown on OfficeAssistant's main page. The person sees them only behind the AI's picture.
+The image asks Gemini which models the key can use. It offers the configured free models first, and the other conversation models when Google renames them. The models are not shown on OfficeAssistant's main page. The person sees them only behind the AI Agent icon.
 
 ## What Gemini may do
 
@@ -58,7 +58,7 @@ The image has Chromium and xpra, the same as OfficeAssistant. The person's own s
 The browser profile is in the AI's home folder, so the Google sign in and any service sign ins survive a new image.
 
 No AI window opens by itself.
-OfficeAssistant shows whether Gemini is signed in, with Gemini's name and picture.
+OfficeAssistant shows whether Gemini is signed in, with its own AI Agent name and icon, "Powered by Gemini".
 Its single sign in button calls `POST /api/signin`.
 This image then opens its sign in browser.
 OfficeAssistant never opens or proxies the sign in page, and never handles the credentials.
@@ -77,7 +77,7 @@ The image implements interface version 1:
 
 | Endpoint | Does |
 | --- | --- |
-| `GET /api/status` | Whether Gemini is ready, with its name, picture, models and API key sign in |
+| `GET /api/status` | Whether Gemini is ready, with its name, models and API key sign in |
 | `POST /api/signin` | Opens the API key page in Gemini's own browser |
 | `POST /api/model` | Changes the model, for new and running sessions |
 | `POST /api/sessions` | Starts a session |

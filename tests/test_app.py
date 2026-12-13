@@ -37,7 +37,7 @@ async def test_status_asks_for_sign_in(make_settings, live_server):
             assert answer["authMode"] == "api_key"
             assert "API key" in answer["signInHint"]
             assert answer["ready"] is False
-            assert answer["image"].startswith("data:image/svg+xml;base64,")
+            assert "image" not in answer
             assert any(model["id"] == "gemini-3.5-flash-lite" for model in answer["models"])
             page = await http.get("/signin")
             assert "AI Studio" in page.text

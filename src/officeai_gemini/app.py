@@ -24,7 +24,6 @@ from .models import list_models
 from .redact import register_secret
 from .session import AgentFactory, Session, SessionClosed
 from .settings import (
-    AGENT_IMAGE,
     MODEL_ID,
     Settings,
     configured_models,
@@ -83,7 +82,6 @@ class AppState:
         return {
             **STATUS,
             "name": self.settings.name,
-            "image": AGENT_IMAGE,
             "model": self.model,
             "modelName": model_name(self.model),
             "models": models,

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import json
 import os
 import re
@@ -51,16 +50,6 @@ UNSET_ALWAYS = (
     "CLAUDE_CONFIG_DIR",
 )
 
-# The image shown for the agent. It is part of the agent interface, so
-# OfficeAssistant shows the provider's own image and name.
-AGENT_IMAGE = "data:image/svg+xml;base64," + base64.b64encode(
-    (
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
-        '<rect width="64" height="64" rx="16" fill="#4285f4"/>'
-        '<path d="M32 9l4.6 18.4L55 32l-18.4 4.6L32 55l-4.6-18.4L9 32l18.4-4.6z" fill="#fff"/>'
-        "</svg>"
-    ).encode("utf-8")
-).decode("ascii")
 
 
 @dataclass(frozen=True)

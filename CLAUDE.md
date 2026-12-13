@@ -40,9 +40,9 @@ This image has no MCP server of its own.
 ## Signing in
 
 * Google AI Studio gives a free API key without billing. The free tier covers Flash and Flash-Lite models. Google may use free tier content to improve its products, so the page says so and customer data needs a paid key.
-* OfficeAssistant shows Gemini's name and picture and the sign in state, with one sign in button. The button calls `POST /api/signin`, and this image opens its sign in page. No window opens before that. OfficeAssistant never opens or proxies the sign in page, and never handles the credentials.
+* OfficeAssistant shows its own AI Agent name and icon, "Powered by Gemini", and the sign in state, with one sign in button. The button calls `POST /api/signin`, and this image opens its sign in page. No window opens before that. OfficeAssistant never opens or proxies the sign in page, and never handles the credentials.
 * The person signs in to Google, creates a key and pastes it into the page. The key is checked with Gemini, then kept in the AI home with permissions `600`.
-* The model is not shown on OfficeAssistant's main page. When signed in, Gemini's picture sits in the top bar. Clicking it shows the model and lets the person choose another, through `POST /api/model`. This image keeps the choice in the AI home.
+* The model is not shown on OfficeAssistant's main page. When signed in, the AI Agent icon sits in the top bar. Clicking it shows the model and lets the person choose another, through `POST /api/model`. This image keeps the choice in the AI home.
 
 ## Rules
 
