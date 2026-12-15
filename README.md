@@ -4,6 +4,13 @@ Gemini as OfficeAssistant's AI, in its own Docker image.
 
 Public repository: https://github.com/officefloor/OfficeAI_Gemini. Licence: Apache 2.0.
 
+## Why
+
+AI is taking over much of the work junior developers once learned on, so fewer of them get the chance to gain experience.
+AI also brings down what custom software costs to build.
+OfficeAssistant aims to make custom software affordable for small businesses, a market that could rarely pay for it before.
+A bigger market means more work where junior developers can help small businesses with their IT, and gain experience doing it.
+
 ## What it is
 
 OfficeAssistant runs as two containers on the person's computer:
