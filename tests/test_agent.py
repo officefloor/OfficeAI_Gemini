@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +13,7 @@ from google.genai import errors as genai_errors
 from google.genai import types
 from mcp import types as mcp_types
 
+from officeai_gemini import files
 from officeai_gemini.agent import (
     MAX_STEPS,
     GeminiAgent,
@@ -21,7 +23,9 @@ from officeai_gemini.agent import (
     find_api_error,
     has_cancelled,
     is_secret_file,
+    mcp_parts,
     read_guide,
+    mcp_result as answer_for_gemini,
     tool_declarations,
 )
 from officeai_gemini.auth import Auth
@@ -488,3 +492,113 @@ def test_reads_the_web_window_from_the_environment(monkeypatch):
     assert Settings.from_environment().web_mcp_url is None
     monkeypatch.setenv("OFFICEASSISTANT_MCP_URL", "http://officeassistant:7880/mcp")
     assert Settings.from_environment().web_mcp_url == "http://officeassistant:7880/mcp"
+
+
+FILES = Path(__file__).parent / "files"
+
+
+def given_file(name: str, kind: str, data: bytes | None = None, text: str | None = None):
+    """An answer of OfficeAssistant's examples.read, as it gives a file the person gave."""
+
+    uri = f"officeassistant://examples/{name}"
+    if text is not None:
+        resource = mcp_types.TextResourceContents(uri=uri, mimeType=kind, text=text)
+    else:
+        resource = mcp_types.BlobResourceContents(
+            uri=uri, mimeType=kind, blob=base64.b64encode(data).decode("ascii")
+        )
+    return SimpleNamespace(
+        content=[
+            mcp_types.TextContent(type="text", text=f"The file {name} the person gave, {kind}."),
+            mcp_types.EmbeddedResource(type="resource", resource=resource),
+        ],
+        structured_content={"status": "given", "name": name, "kind": kind},
+        is_error=False,
+    )
+
+
+class FakeExamples(FakeMcp):
+    """Gives each file by its name, as OfficeAssistant's examples.read does."""
+
+    def __init__(self, given):
+        super().__init__([tool("examples.read")])
+        self.given = given
+
+    async def call_tool(self, name, arguments):
+        self.calls.append((name, arguments))
+        return self.given[arguments["name"]]
+
+
+@pytest.mark.anyio
+async def test_reads_a_pdf_and_a_spreadsheet_the_person_gave(tmp_path):
+    build = FakeMcp([tool("build")])
+    pdf = (FILES / "Order form.pdf").read_bytes()
+    web = FakeExamples(
+        {
+            "Order form.pdf": given_file("Order form.pdf", files.PDF, pdf),
+            "Price list.xlsx": given_file("Price list.xlsx", files.XLSX, (FILES / "Price list.xlsx").read_bytes()),
+        }
+    )
+    agent, events, _, _ = make_agent(
+        tmp_path,
+        [
+            answer("", [types.FunctionCall(name="examples_read", args={"name": "Order form.pdf"}, id="1")]),
+            answer("", [types.FunctionCall(name="examples_read", args={"name": "Price list.xlsx"}, id="2")]),
+            answer("The prices match."),
+        ],
+        build,
+        servers_factory({"http://officebuild/mcp": build, "http://officeassistant:7880/mcp": web}),
+        web_mcp_url="http://officeassistant:7880/mcp",
+    )
+
+    await agent.send("Look at my files")
+
+    assert events._events[-1].name == "done"
+
+    # The PDF is given to Gemini as the file itself
+    form = agent._contents[2].parts[0].function_response
+    assert form.parts[0].inline_data.data == pdf
+    assert form.parts[0].inline_data.mime_type == "application/pdf"
+    assert "The file is attached." in form.response["content"]
+    assert "file" not in form.response
+
+    # The spreadsheet as the text of its sheets
+    prices = agent._contents[4].parts[0].function_response
+    assert not prices.parts
+    assert prices.response["file"] == "Sheet: Prices\nProduct\tPrice\nBread\t4.50\nCake\t12.00"
+    assert "its cells split by tabs" in prices.response["content"]
+    assert "UEsDB" not in prices.response["content"], "Never the spreadsheet's bytes"
+
+
+def test_a_text_file_is_given_whole():
+    long = "name,price\n" + "Sponge,30\n" * 5000
+    result = answer_for_gemini(given_file("prices.csv", "text/csv", text=long))
+
+    assert result["file"] == long, "Longer than the words of a tool's answer, yet kept whole"
+    assert "officeassistant://" not in result["content"]
+    assert mcp_parts(given_file("prices.csv", "text/csv", text=long)) == []
+
+
+def test_a_very_long_file_says_it_is_cut():
+    result = answer_for_gemini(given_file("notes.txt", "text/plain", text="a" * 300_000))
+
+    assert result["file"].endswith("The rest of the file is left out, as it is too long.")
+    assert result["file"].startswith("a" * 200_000)
+
+
+@pytest.mark.parametrize(
+    "name, kind, data, said",
+    [
+        ("letter.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", b"PK\3\4",
+         files.NOT_READ),
+        ("prices.xls", "application/vnd.ms-excel", b"\xd0\xcf\x11\xe0", files.NOT_READ),
+        ("prices.xlsx", files.XLSX, b"not a zip", "The spreadsheet can not be read. Ask the person to give it as .csv."),
+    ],
+)
+def test_a_file_that_can_not_be_read_says_what_to_ask(name, kind, data, said):
+    given = given_file(name, kind, data)
+    result = answer_for_gemini(given)
+
+    assert said in result["content"]
+    assert "file" not in result
+    assert mcp_parts(given) == []

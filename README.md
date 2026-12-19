@@ -35,6 +35,7 @@ The image asks Gemini which models the key can use. It offers the configured fre
 * Read and change the application in `/work`, through the image's own file tools.
 * Use OfficeBuild's MCP tools to build and check the application.
 * Ask the person questions.
+* Read the files the person gives, through OfficeAssistant's `examples.read`. Gemini is given a PDF or an image as the file itself, a text file as its text, and an `.xlsx` or `.ods` spreadsheet as the text of each sheet, its cells split by tabs, as Gemini reads no spreadsheet. The image turns a spreadsheet into text with Python's own library only. Any other kind, such as a Word document or an old `.xls`, is not read, and Gemini is told to ask the person for a PDF, an `.xlsx` or a `.csv`.
 
 It may not deploy or remove an application, or add users. Those tools are never given to Gemini. Deploying is a button the person presses in OfficeAssistant. The container is the sandbox: it sees only its own home folder and `/work`.
 
