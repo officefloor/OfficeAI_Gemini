@@ -5,8 +5,9 @@
 #   2. Builds, tests and publishes the image as that version and latest, to
 #      GitHub's container registry. A release candidate is never latest
 #   3. Tags the code with the version
-#   4. Moves VERSION to the next patch, such as 0.1.1 after 0.1.0, and builds
-#      that version's artifact, so OfficeBootstrap can pin it straight away
+#   4. Moves VERSION to the next patch, such as 0.1.1 after 0.1.0, once its
+#      checks pass, as main takes nothing else, then starts the build of main
+#      keeping that version's artifact, so OfficeBootstrap can pin it
 #
 # People get a release only when OfficeBootstrap's configuration pins it.
 
@@ -80,13 +81,11 @@ jobs:
       ref: ${{ needs.version.outputs.ref }}
 
   tag:
-    name: Tag, and develop the next version
+    name: Tag
     needs: [ version, image ]
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    outputs:
-      next: ${{ steps.next.outputs.ref }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -101,11 +100,27 @@ jobs:
           git tag "v$VERSION" "$REF"
           git push origin "v$VERSION"
 
-      # Not after a release candidate, which leads to its own release
-      - name: Next version
-        id: next
-        if: ${{ !contains(needs.version.outputs.version, '-') }}
+  next:
+    name: Develop the next version
+    needs: [ version, tag ]
+    # Not after a release candidate, which leads to its own release
+    if: ${{ !contains(needs.version.outputs.version, '-') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      # Starts the checks on the commit, and says on it that they passed, as main
+      # takes only what they passed on
+      actions: write
+      statuses: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Next version, once its checks pass
         env:
+          GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           IFS=. read -r MAJOR MINOR PATCH <<< "$VERSION"
@@ -119,18 +134,8 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git commit --quiet --message "Develop $NEXT, after releasing $VERSION" VERSION
-          git push origin HEAD:main
-          echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          .github/to-main.sh "release/$NEXT" image.yml Build
 
-  # A push by this workflow starts no other workflow, so the next version's
-  # artifact is built here
-  next:
-    name: Next version's artifact
-    needs: tag
-    if: needs.tag.outputs.next
-    permissions:
-      contents: read
-      packages: write
-    uses: ./.github/workflows/image.yml
-    with:
-      ref: ${{ needs.tag.outputs.next }}
+          # The push above starts no workflow, so the next version's image is
+          # built and kept here, as a build of main
+          gh workflow run image.yml --ref main
