@@ -409,13 +409,13 @@ def check_sign_in_origin(request: Request) -> None:
         return
     host = urlsplit(origin).hostname
     if host not in ("127.0.0.1", "localhost", "officeassistant-ai", "officeassistant"):
-        raise HTTPException(status_code=403, detail="The sign in must come from OfficeAssistant.")
+        raise HTTPException(status_code=403, detail="The sign in must come from Office Assistant.")
 
 
 def connected_page(settings: Settings) -> str:
     body = (
         f"<p>{escape(settings.name)} is connected.</p>"
-        "<p>You can close this window and return to OfficeAssistant.</p>"
+        "<p>You can close this window and return to Office Assistant.</p>"
         '<p><a href="/signin?change=1">Use a different API key</a></p>'
     )
     return page(f"{settings.name} is connected", body)
@@ -432,11 +432,11 @@ def api_key_page(settings: Settings, error: str | None) -> str:
     if error in messages:
         notice = f'<p class="notice">{messages[error]}</p>'
     body = (
-        f"<p>OfficeAssistant uses {escape(settings.name)}, from Google.</p>"
+        f"<p>Office Assistant uses {escape(settings.name)}, from Google.</p>"
         "<p>Add a Google AI Studio API key. Create one at "
         '<a href="https://aistudio.google.com/app/apikey" target="_blank" rel="noreferrer">'
         "aistudio.google.com</a>.</p>"
-        "<p>The free tier is enough to try OfficeAssistant. It has lower limits, and Google may use "
+        "<p>The free tier is enough to try Office Assistant. It has lower limits, and Google may use "
         "free tier content to improve its products. For customer data, use a paid key.</p>"
         "<p>The key is kept in your own folder on this computer. It is never shown to the AI.</p>"
         f"{notice}"
@@ -457,7 +457,7 @@ def page(title: str, body: str) -> str:
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{escape(title)} · OfficeAssistant</title>
+<title>{escape(title)} · Office Assistant</title>
 <style>
 :root {{ color-scheme: light dark; }}
 body {{ font-family: system-ui, sans-serif; line-height: 1.5; margin: 0; }}
