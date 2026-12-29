@@ -66,7 +66,7 @@ The image has Chromium and xpra, the same as OfficeAssistant. The person's own s
 The browser profile is in the AI's home folder, so the Google sign in and any service sign ins survive a new image.
 
 No AI window opens by itself.
-OfficeAssistant shows whether Gemini is signed in, with its own AI Agent name and icon, "Powered by Gemini".
+OfficeAssistant shows whether Gemini is signed in, with its own AI Agent name and icon, "Using Gemini".
 Its single sign in button calls `POST /api/signin`.
 This image then opens its sign in browser.
 OfficeAssistant never opens or proxies the sign in page, and never handles the credentials.
